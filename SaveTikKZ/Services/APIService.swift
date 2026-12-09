@@ -469,10 +469,12 @@ nonisolated class DouyinService: @unchecked Sendable {
         throw NSError(domain: "DouyinService", code: -1, userInfo: [NSLocalizedDescriptionKey: "解析失败：无法获取目标作品 ID"])
     }
     
-    // MARK: - 网络会话生命周期管理 (纯净隔离 + 自动保活 + 连接重置)
+    // MARK: - 网络会话生命周期管理 (纯净隔离 + 自动保活 + 连接重置 + 独立高速下载通道)
     private let sessionLock = NSLock()
     private var _systemSession: URLSession?
     private var _directSession: URLSession?
+    private var _downloadSystemSession: URLSession?
+    private var _downloadDirectSession: URLSession?
     
     private static func makeSessionConfiguration(direct: Bool) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
@@ -486,6 +488,23 @@ nonisolated class DouyinService: @unchecked Sendable {
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 60
+        return config
+    }
+    
+    /// 视频大文件专用下载会话：短单包空闲超时 (12s 快速剔除卡死节点) + 长资源总超时 (600s 防止 4K 大文件半途被掐断) + 高并发连接池
+    private static func makeDownloadSessionConfiguration(direct: Bool) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        if direct {
+            config.connectionProxyDictionary = [:]
+        }
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 600
+        config.httpMaximumConnectionsPerHost = 8
         return config
     }
     
@@ -507,7 +526,25 @@ nonisolated class DouyinService: @unchecked Sendable {
         return s
     }
     
-    /// 当遇到 403 阻断或重置用户凭据时，彻底切断已污染的 HTTP/2 传输通道并重置会话
+    var downloadSystemSession: URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let s = _downloadSystemSession { return s }
+        let s = URLSession(configuration: Self.makeDownloadSessionConfiguration(direct: false))
+        _downloadSystemSession = s
+        return s
+    }
+    
+    var downloadDirectSession: URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let s = _downloadDirectSession { return s }
+        let s = URLSession(configuration: Self.makeDownloadSessionConfiguration(direct: true))
+        _downloadDirectSession = s
+        return s
+    }
+    
+    /// 当遇到 403 阻断或重置用户凭据时，仅切断已污染的 API HTTP/2 传输通道，不影响正在进行中的大文件视频下载
     func resetSessions() {
         sessionLock.lock()
         let oldSys = _systemSession
@@ -541,17 +578,17 @@ nonisolated class DouyinService: @unchecked Sendable {
     
     func performResilientDownload(for request: URLRequest, forceDirect: Bool = false) async throws -> (URL, URLResponse) {
         if forceDirect {
-            return try await directSession.download(for: request)
+            return try await downloadDirectSession.download(for: request)
         }
         
         do {
-            return try await systemSession.download(for: request)
+            return try await downloadDirectSession.download(for: request)
         } catch {
             let nsErr = error as NSError
             if nsErr.domain == NSURLErrorDomain || nsErr.domain == (kCFErrorDomainCFNetwork as String) ||
                nsErr.code == 310 || nsErr.code == -1004 || nsErr.code == -1009 || nsErr.code == -1001 || nsErr.code == -1005 {
-                print("ℹ️ [DouyinService] 系统路由下载受阻 (\(nsErr.code): \(error.localizedDescription))，自动降级直连国内节点...")
-                return try await directSession.download(for: request)
+                print("ℹ️ [DouyinService] 直连下载受阻 (\(nsErr.code): \(error.localizedDescription))，尝试系统路由...")
+                return try await downloadSystemSession.download(for: request)
             }
             throw error
         }
@@ -1085,9 +1122,41 @@ nonisolated class DouyinService: @unchecked Sendable {
     }
     
     // MARK: - 5. 解析作品流与元数据
+    /// 基于 Unicode 字符集属性深度净化文件名组件，剔除 APFS 拒收的未分配码位(如 U+FFF4)、控制字符与隐形空白填充符
+    static func sanitizeFilenameComponent(_ input: String) -> String {
+        let filteredScalars = input.unicodeScalars.filter { scalar in
+            let props = scalar.properties
+            // 1. 剔除未分配码位(Cn)、控制符(Cc)、私有区(Co)、代理区(Cs)及非字符(Noncharacter)
+            switch props.generalCategory {
+            case .unassigned, .control, .privateUse, .surrogate:
+                return false
+            default:
+                break
+            }
+            if props.isNoncharacterCodePoint {
+                return false
+            }
+            // 2. 剔除所有默认可忽略的隐形填充字符 (如 U+FFF4、韩文填充符 U+115F/U+1160/U+3164/U+FFA0、零宽空格 U+200B、BOM U+FEFF 等)
+            //    但保留合法复合 Emoji 必需的零宽连接符 (ZWJ U+200D) 与变体选择符 (VS16 U+FE0F)
+            if props.isDefaultIgnorableCodePoint && !props.isJoinControl && !props.isVariationSelector {
+                return false
+            }
+            return true
+        }
+        
+        var cleaned = String(String.UnicodeScalarView(filteredScalars))
+        // 3. 替换文件系统非法标点符号并压缩首尾及连续空白
+        cleaned = cleaned.replacingOccurrences(of: "[<>:\"/\\\\|?*]", with: "_", options: .regularExpression)
+        cleaned = cleaned.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        return cleaned.isEmpty ? "unknown" : cleaned
+    }
+    
     private func extractParsedData(awemeDetail: [String: Any]) throws -> (mediaType: String, streams: [VideoStream]?, images: [ImageItem]?, metadata: [String: String]) {
         let author = awemeDetail["author"] as? [String: Any]
-        let nickname = author?["nickname"] as? String ?? "unknown"
+        let rawNickname = author?["nickname"] as? String ?? "unknown"
+        let nickname = Self.sanitizeFilenameComponent(rawNickname)
         
         let createTimeTs = awemeDetail["create_time"] as? Int ?? 0
         let date = Date(timeIntervalSince1970: TimeInterval(createTimeTs))
@@ -1294,8 +1363,281 @@ nonisolated class APIService: @unchecked Sendable {
         }
     }
     
+    // MARK: - 高速多源下载引擎 (多 CDN 竞速探活 + HTTP Range 多线程并发分片 + 智能容灾)
+    
+    private struct CDNProbeResult: Sendable {
+        let resolvedURL: URL
+        let originalURL: URL
+        let totalSize: Int64
+        let supportsRange: Bool
+        let useDirect: Bool
+    }
+    
+    /// 智能排序候选 CDN：去重、避开标有 overload=1 的过载节点、优先直出媒体 CDN
+    private func prioritizedDownloadURLs(from rawUrls: [String]) -> [URL] {
+        var seen = Set<String>()
+        var urls: [URL] = []
+        for s in rawUrls {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !seen.contains(trimmed), let u = URL(string: trimmed) else { continue }
+            seen.insert(trimmed)
+            urls.append(u)
+        }
+        return urls.sorted { a, b in
+            let scoreA = cdnPriorityScore(a)
+            let scoreB = cdnPriorityScore(b)
+            return scoreA > scoreB
+        }
+    }
+    
+    private func cdnPriorityScore(_ url: URL) -> Int {
+        let abs = url.absoluteString.lowercased()
+        let host = (url.host ?? "").lowercased()
+        var score = 0
+        // 明显过载节点降权
+        if abs.contains("overload=1") { score -= 50 }
+        // 需要二次 302 跳转的 play 入口略低于直连 CDN，但仍参与竞速
+        if host.contains("douyin.com") && url.path.contains("/aweme/v1/play") {
+            score -= 10
+        } else {
+            score += 10
+        }
+        return score
+    }
+    
+    private func makeMediaRequest(url: URL, range: String? = nil, timeout: TimeInterval = 15) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.setValue("https://www.douyin.com/", forHTTPHeaderField: "Referer")
+        request.setValue(ABogus.defaultUA, forHTTPHeaderField: "User-Agent")
+        if let range = range {
+            request.setValue(range, forHTTPHeaderField: "Range")
+        }
+        request.httpShouldHandleCookies = false
+        request.timeoutInterval = timeout
+        return request
+    }
+    
+    /// 解析 Content-Range (如 "bytes 0-0/18456789") 提取精确文件总字节数
+    private func parseTotalSize(fromContentRange header: String?) -> Int64? {
+        guard let header = header, let slashIdx = header.lastIndex(of: "/") else { return nil }
+        let totalStr = header[header.index(after: slashIdx)...].trimmingCharacters(in: .whitespaces)
+        return Int64(totalStr)
+    }
+    
+    /// 使用 URLSession.bytes(for:) 并发竞速探活多个 CDN 节点 (仅拉取响应头，零流量浪费)，毫秒级选出最先响应的健康节点
+    private func raceProbeCDN(urls: [URL], useDirect: Bool) async -> CDNProbeResult? {
+        guard !urls.isEmpty else { return nil }
+        let session = useDirect ? DouyinService.shared.downloadDirectSession : DouyinService.shared.downloadSystemSession
+        
+        return await withTaskGroup(of: CDNProbeResult?.self) { group in
+            for url in urls {
+                group.addTask {
+                    let req = self.makeMediaRequest(url: url, range: "bytes=0-0", timeout: 8)
+                    do {
+                        let (_, response) = try await session.bytes(for: req)
+                        guard let httpRes = response as? HTTPURLResponse else { return nil }
+                        let resolved = httpRes.url ?? url
+                        
+                        if httpRes.statusCode == 206 {
+                            let total = self.parseTotalSize(fromContentRange: httpRes.value(forHTTPHeaderField: "Content-Range")) ?? 0
+                            if total > 0 {
+                                return CDNProbeResult(
+                                    resolvedURL: resolved,
+                                    originalURL: url,
+                                    totalSize: total,
+                                    supportsRange: true,
+                                    useDirect: useDirect
+                                )
+                            }
+                        } else if (200...299).contains(httpRes.statusCode) {
+                            let total = httpRes.expectedContentLength > 0 ? httpRes.expectedContentLength : 0
+                            return CDNProbeResult(
+                                resolvedURL: resolved,
+                                originalURL: url,
+                                totalSize: total,
+                                supportsRange: false,
+                                useDirect: useDirect
+                            )
+                        }
+                    } catch {
+                        // 单节点超时或连接重置，静默淘汰，由其他健康节点胜出
+                    }
+                    return nil
+                }
+            }
+            
+            for await result in group {
+                if let winner = result {
+                    group.cancelAll()
+                    return winner
+                }
+            }
+            return nil
+        }
+    }
+    
+    /// HTTP Range 多线程并发分片下载：突破抖音 CDN 单连接限速，支持分片级跨 CDN 容错切换与流式合并
+    private func downloadWithChunks(
+        probe: CDNProbeResult,
+        fallbackURLs: [URL],
+        destinationURL: URL
+    ) async throws {
+        let totalSize = probe.totalSize
+        let chunkCount: Int
+        if totalSize >= 40 * 1024 * 1024 {
+            chunkCount = 8
+        } else if totalSize >= 10 * 1024 * 1024 {
+            chunkCount = 6
+        } else {
+            chunkCount = 4
+        }
+        
+        // 构建分片尝试源列表：胜出直连 URL 排最前，其余候选 CDN 作为分片级故障切换备用源
+        var poolURLs: [URL] = [probe.resolvedURL]
+        for u in fallbackURLs where u != probe.resolvedURL && u != probe.originalURL {
+            poolURLs.append(u)
+        }
+        
+        let session = probe.useDirect ? DouyinService.shared.downloadDirectSession : DouyinService.shared.downloadSystemSession
+        let altSession = probe.useDirect ? DouyinService.shared.downloadSystemSession : DouyinService.shared.downloadDirectSession
+        
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SaveTikKZ_Chunks_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        
+        let chunkSize = (totalSize + Int64(chunkCount) - 1) / Int64(chunkCount)
+        let hostName = probe.resolvedURL.host ?? "unknown"
+        let sizeMB = Double(totalSize) / (1024.0 * 1024.0)
+        print("⚡️ [DownloadEngine] 命中极速节点 [\(hostName)] (\(probe.useDirect ? "直连" : "系统路由")) | 大小: \(String(format: "%.2f", sizeMB)) MB | 开启 \(chunkCount) 线程分片并发下载...")
+        
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 0..<chunkCount {
+                let start = Int64(idx) * chunkSize
+                if start >= totalSize { continue }
+                let end = min(start + chunkSize - 1, totalSize - 1)
+                let expectedLen = end - start + 1
+                let partFileURL = workDir.appendingPathComponent("part_\(idx).bin")
+                let capturedPool = poolURLs
+                
+                group.addTask {
+                    var lastChunkErr: Error?
+                    let maxChunkAttempts = max(3, capturedPool.count + 1)
+                    
+                    for attempt in 0..<maxChunkAttempts {
+                        let targetURL = capturedPool[attempt % capturedPool.count]
+                        let activeSession = (attempt == maxChunkAttempts - 1) ? altSession : session
+                        let req = self.makeMediaRequest(url: targetURL, range: "bytes=\(start)-\(end)", timeout: 15)
+                        
+                        do {
+                            let (tempPartURL, response) = try await activeSession.download(for: req)
+                            guard let httpRes = response as? HTTPURLResponse, httpRes.statusCode == 206 else {
+                                try? FileManager.default.removeItem(at: tempPartURL)
+                                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                                throw NSError(domain: "APIService", code: code, userInfo: [NSLocalizedDescriptionKey: "分片 \(idx) 状态码异常: \(code)"])
+                            }
+                            
+                            let attrs = try FileManager.default.attributesOfItem(atPath: tempPartURL.path)
+                            let actualLen = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+                            guard actualLen == expectedLen else {
+                                try? FileManager.default.removeItem(at: tempPartURL)
+                                throw NSError(domain: "APIService", code: -2, userInfo: [NSLocalizedDescriptionKey: "分片 \(idx) 字节不完整: \(actualLen)/\(expectedLen)"])
+                            }
+                            
+                            if FileManager.default.fileExists(atPath: partFileURL.path) {
+                                try? FileManager.default.removeItem(at: partFileURL)
+                            }
+                            try FileManager.default.moveItem(at: tempPartURL, to: partFileURL)
+                            return
+                        } catch {
+                            lastChunkErr = error
+                            if attempt < maxChunkAttempts - 1 {
+                                try? await Task.sleep(nanoseconds: 200_000_000)
+                            }
+                        }
+                    }
+                    
+                    throw lastChunkErr ?? NSError(domain: "APIService", code: -1, userInfo: [NSLocalizedDescriptionKey: "分片 \(idx) 下载失败"])
+                }
+            }
+            try await group.waitForAll()
+        }
+        
+        // 顺序流式合并分片（512KB buffer，低内存占用）
+        let mergedURL = workDir.appendingPathComponent("merged.mp4")
+        FileManager.default.createFile(atPath: mergedURL.path, contents: nil)
+        let outHandle = try FileHandle(forWritingTo: mergedURL)
+        var writtenBytes: Int64 = 0
+        do {
+            for idx in 0..<chunkCount {
+                let start = Int64(idx) * chunkSize
+                if start >= totalSize { continue }
+                let partFileURL = workDir.appendingPathComponent("part_\(idx).bin")
+                let inHandle = try FileHandle(forReadingFrom: partFileURL)
+                defer { try? inHandle.close() }
+                while let buffer = try inHandle.read(upToCount: 512 * 1024), !buffer.isEmpty {
+                    try outHandle.write(contentsOf: buffer)
+                    writtenBytes += Int64(buffer.count)
+                }
+            }
+            try outHandle.close()
+        } catch {
+            try? outHandle.close()
+            throw error
+        }
+        
+        guard writtenBytes == totalSize else {
+            throw NSError(domain: "APIService", code: -3, userInfo: [NSLocalizedDescriptionKey: "分片合并校验失败: \(writtenBytes)/\(totalSize)"])
+        }
+        
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try FileManager.default.removeItem(at: destinationURL)
+        }
+        try FileManager.default.moveItem(at: mergedURL, to: destinationURL)
+    }
+    
+    /// 单流多源容灾下载（用于小文件或不支持 Range 分片的节点兜底）
+    private func downloadSingleStreamWithFallback(
+        urls: [URL],
+        preferDirect: Bool,
+        destinationURL: URL
+    ) async throws {
+        var lastError: Error?
+        let sessionOrder: [(Bool, URLSession)] = preferDirect
+            ? [(true, DouyinService.shared.downloadDirectSession), (false, DouyinService.shared.downloadSystemSession)]
+            : [(false, DouyinService.shared.downloadSystemSession), (true, DouyinService.shared.downloadDirectSession)]
+        
+        for (isDirect, session) in sessionOrder {
+            for url in urls {
+                let req = makeMediaRequest(url: url, range: nil, timeout: 15)
+                do {
+                    let (tempURL, response) = try await session.download(for: req)
+                    guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
+                        try? FileManager.default.removeItem(at: tempURL)
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                        lastError = NSError(domain: "APIService", code: code, userInfo: [NSLocalizedDescriptionKey: "视频下载失败，HTTP状态码: \(code)"])
+                        continue
+                    }
+                    
+                    if FileManager.default.fileExists(atPath: destinationURL.path) {
+                        try FileManager.default.removeItem(at: destinationURL)
+                    }
+                    try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+                    print("📥 [DownloadEngine] 单流下载完成 [\(url.host ?? "unknown")] (\(isDirect ? "直连" : "系统路由"))")
+                    return
+                } catch {
+                    lastError = error
+                    print("⚠️ [DownloadEngine] 节点 [\(url.host ?? "unknown")] (\(isDirect ? "直连" : "系统路由")) 受阻: \(error.localizedDescription)，切换备用节点...")
+                }
+            }
+        }
+        
+        throw lastError ?? NSError(domain: "APIService", code: -1, userInfo: [NSLocalizedDescriptionKey: "所有备用 CDN 节点均下载失败"])
+    }
+    
     private func performVideoDownload(stream: VideoStream, metadata: [String: String]?) async throws {
-        let nickname = metadata?["nickname"] ?? "unknown"
+        let startTime = Date()
+        let nickname = DouyinService.sanitizeFilenameComponent(metadata?["nickname"] ?? stream.nickname)
         let createTime = metadata?["create_time"] ?? "unknown"
         let resP = min(stream.width, stream.height)
         let fps = stream.fps
@@ -1304,9 +1646,10 @@ nonisolated class APIService: @unchecked Sendable {
         let hdrTag = stream.isHDR ? "_HDR" : ""
         
         let rawFilename = "\(nickname)_\(createTime)_\(resP)p_\(fps)fps_\(encoding)_\(bitRate)\(hdrTag).mp4"
-        let safeFilename = rawFilename.replacingOccurrences(of: "[<>:\"/\\\\|?*]", with: "_", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+        let safeFilename = DouyinService.sanitizeFilenameComponent(rawFilename)
         
-        guard let firstUrlStr = stream.urlList.first, let downloadUrl = URL(string: firstUrlStr) else {
+        let candidateURLs = prioritizedDownloadURLs(from: stream.urlList)
+        guard !candidateURLs.isEmpty else {
             throw NSError(domain: "APIService", code: -1, userInfo: [NSLocalizedDescriptionKey: "无可用视频下载地址"])
         }
         
@@ -1315,20 +1658,34 @@ nonisolated class APIService: @unchecked Sendable {
         try FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
         let destinationURL = saveDir.appendingPathComponent(safeFilename)
         
-        var request = URLRequest(url: downloadUrl)
-        request.setValue("https://www.douyin.com/", forHTTPHeaderField: "Referer")
-        request.setValue(ABogus.defaultUA, forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 60
-        
-        let (tempURL, response) = try await DouyinService.shared.performResilientDownload(for: request)
-        guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-            throw NSError(domain: "APIService", code: -1, userInfo: [NSLocalizedDescriptionKey: "视频下载失败，HTTP状态码: \((response as? HTTPURLResponse)?.statusCode ?? -1)"])
+        // 1. 多 CDN 并发竞速探活（优先国内直连，失败自动回退系统路由），瞬间避开 overload=1 拥塞节点
+        var probeResult = await raceProbeCDN(urls: candidateURLs, useDirect: true)
+        if probeResult == nil {
+            probeResult = await raceProbeCDN(urls: candidateURLs, useDirect: false)
         }
         
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
+        // 2. 高清/大体积视频（>= 2MB 且支持 Range）走多线程并发分片引擎；否则走优选单流容灾下载
+        let chunkThreshold: Int64 = 2 * 1024 * 1024
+        if let probe = probeResult, probe.supportsRange, probe.totalSize >= chunkThreshold {
+            do {
+                try await downloadWithChunks(probe: probe, fallbackURLs: candidateURLs, destinationURL: destinationURL)
+            } catch {
+                print("⚠️ [DownloadEngine] 分片下载异常 (\(error.localizedDescription))，自动回退多源单流下载...")
+                var orderedFallback = [probe.resolvedURL]
+                orderedFallback.append(contentsOf: candidateURLs.filter { $0 != probe.resolvedURL })
+                try await downloadSingleStreamWithFallback(urls: orderedFallback, preferDirect: probe.useDirect, destinationURL: destinationURL)
+            }
+        } else {
+            var orderedURLs = candidateURLs
+            if let probe = probeResult {
+                orderedURLs = [probe.resolvedURL] + candidateURLs.filter { $0 != probe.resolvedURL }
+            }
+            try await downloadSingleStreamWithFallback(urls: orderedURLs, preferDirect: probeResult?.useDirect ?? true, destinationURL: destinationURL)
         }
-        try FileManager.default.moveItem(at: tempURL, to: destinationURL)
-        print("✅ 视频下载成功: \(destinationURL.path)")
+        
+        let elapsed = max(Date().timeIntervalSince(startTime), 0.01)
+        let fileSize = ((try? FileManager.default.attributesOfItem(atPath: destinationURL.path)[.size]) as? NSNumber)?.doubleValue ?? 0
+        let speedMBs = (fileSize / (1024.0 * 1024.0)) / elapsed
+        print("✅ 视频下载成功 (\(String(format: "%.2f", fileSize / (1024.0 * 1024.0))) MB | 耗时 \(String(format: "%.2f", elapsed))s | 均速 \(String(format: "%.2f", speedMBs)) MB/s): \(destinationURL.path)")
     }
 }
